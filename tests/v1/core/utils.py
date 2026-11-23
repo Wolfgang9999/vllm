@@ -85,7 +85,7 @@ def create_scheduler(
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
-    use_ec_connector: bool | ECTransferConfig = False,
+    use_ec_connector: bool = False,
     ec_role: str | None = None,
     kv_cache_layer_config: KVCacheLayerConfig | None = None,
     mamba_layer_config: KVCacheLayerConfig | None = None,
@@ -99,7 +99,7 @@ def create_scheduler(
     lora_config: LoRAConfig | None = None,
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
-    enable_logging_iteration_details: bool = False,
+    prefix_cache_retention_interval: int | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -129,7 +129,6 @@ def create_scheduler(
         runner=runner,
     )
     if mm_encoder_only:
-        assert model_config.multimodal_config is not None
         model_config.multimodal_config.mm_encoder_only = True
     if use_ec_connector and ec_role == "ec_producer":
         model_config.multimodal_config = MultiModalConfig()
@@ -200,15 +199,15 @@ def create_scheduler(
             spec_kwargs["prompt_lookup_min"] = 1
         speculative_config = SpeculativeConfig(**spec_kwargs)
 
-    ec_transfer_config = None
-    if isinstance(use_ec_connector, ECTransferConfig):
-        ec_transfer_config = use_ec_connector
-    elif use_ec_connector:
-        ec_transfer_config = ECTransferConfig(
+    ec_transfer_config = (
+        ECTransferConfig(
             ec_connector="ECExampleConnector",
             ec_role=ec_role,
             ec_connector_extra_config={"shared_storage_path": "/tmp/ec_test"},
         )
+        if use_ec_connector
+        else None
+    )
 
     diffusion_config: DiffusionConfig | None = None
     if diffusion_canvas_length is not None:
@@ -231,7 +230,6 @@ def create_scheduler(
         lora_config=lora_config,
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
-            enable_logging_iteration_details=enable_logging_iteration_details,
         ),
     )
     if kv_cache_layer_config is None:
@@ -249,6 +247,7 @@ def create_scheduler(
             if mamba_layer_config
             else []
         ),
+        prefix_cache_retention_interval=prefix_cache_retention_interval,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:
@@ -257,7 +256,7 @@ def create_scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=block_size,
-        collect_stats=True,
+        log_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
     return scheduler
