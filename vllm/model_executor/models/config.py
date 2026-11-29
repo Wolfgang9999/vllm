@@ -1844,14 +1844,20 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
         Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
+        scheduler_config = vllm_config.scheduler_config
+        prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+        prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
         if cache_config.enable_prefix_caching:
             from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
 
             _, gdn = qwen_gdn_linear_attn._resolve_gdn_prefill_backend(vllm_config)
-            if gdn != "flashinfer":
+            # Triton exports the checkpoints too since #65186.
+            if gdn not in ("flashinfer", "triton"):
                 logger.info(
                     "Disabling prefix caching for %s: the %s GDN prefill backend "
                     "exports no mid-prefill Mamba states, which prefix caching "
@@ -1860,7 +1866,92 @@ class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
                     gdn,
                 )
                 cache_config.enable_prefix_caching = False
-        _verify_prefix_lm_serving(vllm_config)
+        unsupported = {
+            "KV transfer connectors": vllm_config.kv_transfer_config,
+            "--kv-offloading-size": cache_config.kv_offloading_size is not None,
+            "speculative decoding": vllm_config.speculative_config,
+            "context parallelism": (
+                vllm_config.parallel_config.prefill_context_parallel_size > 1
+                or vllm_config.parallel_config.decode_context_parallel_size > 1
+            ),
+            "micro-batching": vllm_config.parallel_config.use_ubatching,
+            "--prefix-match-unit": (
+                cache_config.enable_prefix_caching and cache_config.prefix_match_unit
+            ),
+            "--scheduler-cls": (
+                scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
+            ),
+        }
+        if features := [name for name, enabled in unsupported.items() if enabled]:
+            raise ValueError(
+                f"{model_config.architecture} does not support {', '.join(features)}"
+            )
+
+        # Fastest measured PrefixLM attention per GPU family (joey-1, 2026-11-12):
+        # SM 8.x and 9.x: Triton, whose prefill runs on FlashAttention-2 / -3;
+        # SM 10.x: FlashAttention-4 with its native mask; SM 11.x and 12.x:
+        # FlashInfer with its native mask (#46558; vLLM picks FA4 only on SM 10.x
+        # and its FA2/FA3 builds have no SM 12.x code).
+        # A per-kind backend wins over the global one, as in the selector.
+        attention_config = vllm_config.attention_config
+        if attention_config.backend is None:
+            from vllm.platforms import current_platform
+
+            capability = current_platform.get_device_capability()
+            major = capability.major if capability is not None else 0
+            if major == 10:
+                attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+            elif major >= 11:
+                attention_config.backend = AttentionBackendEnum.FLASHINFER
+            else:
+                attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+            logger.info(
+                "%s: using %s attention for the PrefixLM ranges",
+                model_config.architecture,
+                attention_config.backend.name,
+            )
+        backend = attention_config.backend_per_kind.get(
+            "full_attention", attention_config.backend
+        )
+        native = (AttentionBackendEnum.FLASHINFER, AttentionBackendEnum.FLASH_ATTN)
+        if backend not in (AttentionBackendEnum.TRITON_ATTN, *native):
+            raise ValueError(
+                f"{model_config.architecture} needs the TRITON_ATTN attention "
+                f"backend for full attention, not {backend.name}"
+            )
+        if backend in native:
+            # FlashInfer (#46558) and FlashAttention (FA4) apply the PrefixLM
+            # ranges natively, but only for models flagged mm-prefix.
+            model_config.model_arch_config.is_mm_prefix_lm = True
+            model_config.__dict__.pop("is_mm_prefix_lm", None)
+
+        # Each prompt is prefilled from its cache hit in one step: with chunked
+        # prefill off, or by PrefixLMScheduler, as the Mamba prefix cache needs
+        # chunked prefill. PrefixLMScheduler also reads streamed requests causally.
+        scheduler_config.enable_chunked_prefill = cache_config.enable_prefix_caching
+        scheduler_config.scheduler_cls = prefix_lm_schedulers[0]
+        scheduler_config.long_prefill_token_threshold = 0
+        # As EngineArgs does with chunked prefill off, raise the step budget to
+        # --max-model-len so a full prompt fits in one step, and to at least
+        # 32768 tokens: these requests are all prefill, and steps that hold
+        # several prompts measured faster (joey-1 and elephant-1 on A100).
+        budget = max(model_config.max_model_len, 32768)
+        if scheduler_config.max_num_batched_tokens < budget:
+            logger.info(
+                "Raising max_num_batched_tokens from %d to %d: %s prefills each "
+                "prompt in one step",
+                scheduler_config.max_num_batched_tokens,
+                budget,
+                model_config.architecture,
+            )
+            scheduler_config.max_num_batched_tokens = budget
+        scheduled = scheduler_config.max_num_scheduled_tokens
+        if scheduled is not None and scheduled < model_config.max_model_len:
+            raise ValueError(
+                f"{model_config.architecture} prefills each prompt in one step, "
+                f"so --max-num-scheduled-tokens ({scheduled}) must be at least "
+                f"--max-model-len ({model_config.max_model_len})"
+            )
 
 
 def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | None":

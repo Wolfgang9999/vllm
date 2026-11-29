@@ -920,6 +920,22 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
+            # The PrefixLM decision models answer text states (/v1/systemone);
+            # serve them text-only unless multimodal input is asked for, so the
+            # vision tower is neither loaded nor profiled.
+            if (
+                self.architecture in ("Qwen3_5ForSlotDecision", "Gemma4ForSlotDecision")
+                and not limit_mm_per_prompt
+                and not enable_mm_embeds
+                and not language_model_only
+            ):
+                logger.info(
+                    "%s: serving text only (pass --limit-mm-per-prompt to accept "
+                    "images)",
+                    self.architecture,
+                )
+                language_model_only = True
+
             mm_config_kwargs = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,

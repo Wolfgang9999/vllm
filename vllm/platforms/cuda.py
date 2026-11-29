@@ -379,6 +379,9 @@ class CudaPlatformBase(Platform):
             and model_config.is_mm_prefix_lm
             and scheduler_config.is_multimodal_model
             and not scheduler_config.disable_chunked_mm_input
+            # The text-only PrefixLM decision model has no mm inputs to keep
+            # whole, and its hybrid prefix cache needs chunked scheduling.
+            and model_config.architecture != "Qwen3_5ForSlotDecision"
         ):
             logger.warning_once(
                 "Forcing --disable_chunked_mm_input for models "
