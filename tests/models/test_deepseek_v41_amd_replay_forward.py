@@ -12,7 +12,7 @@ step: the second half covers the forward by parts, how
 deployments and batches it leaves whole.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -56,7 +56,10 @@ class _RocmKvInsert:
     """SWA cache from `forward_kv`, checked against the KV-only insert."""
 
     def __init__(self, num_tokens: int):
-        from vllm.models.deepseek_v41.attention import _use_v41_mxfp8_kv_record
+        from vllm.models.deepseek_v41.attention import (
+            DeepseekV4Attention,
+            _use_v41_mxfp8_kv_record,
+        )
 
         if not hasattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert"):
             pytest.skip("fused DeepseekV4 KV insert op is not built")
@@ -102,6 +105,9 @@ class _RocmKvInsert:
             ),
             _run_parallel_input_projections=lambda hidden: (hidden, None, None),
             _split_qkv_and_norm=lambda qr_kv: (None, None, self.kv[: qr_kv.shape[0]]),
+        )
+        self.attn._kv_rope_insert = MethodType(
+            DeepseekV4Attention._kv_rope_insert, self.attn
         )
         self.last_rows: int | None = None
         self.last_positions: torch.Tensor | None = None
@@ -455,7 +461,6 @@ def cold_state(monkeypatch):
     cfg.parallel_config.enable_expert_parallel = False
     cfg.parallel_config.prefill_context_parallel_size = 1
     cfg.aux_output_config.enable_return_routed_experts = False
-    cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     cfg.kernel_config.enable_jit_warmup = True
     cfg.model_config.hf_config.hc_mult = 4

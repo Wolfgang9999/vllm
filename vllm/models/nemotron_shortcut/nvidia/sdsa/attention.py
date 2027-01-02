@@ -18,11 +18,14 @@ from vllm.config import (
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    ShortcutAttention,
+    attention_config,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
@@ -66,8 +69,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -133,7 +136,9 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         spec = layer_config.spec.copy_with_new_block_size(
             vllm_config.cache_config.block_size
         )
-        return dataclasses.replace(layer_config, spec=spec)
+        return attention_config(
+            dataclasses.replace(layer_config, spec=spec), vllm_config
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
@@ -387,7 +392,7 @@ class SdsaAttention(nn.Module):
         # model's attention pages with the first attention backend it finds,
         # which must be the core's (NVFP4 K/V pack its pages), not the indexer's.
         indexer_cache_name = f"{prefix}{SDSA_INDEXER_CACHE_SUFFIX}"
-        self.core = Attention(
+        self.core = ShortcutAttention(
             num_heads,
             SDSA_CORE_HEAD_SIZE,
             scale if scale is not None else SDSA_CORE_HEAD_SIZE**-0.5,
@@ -441,7 +446,7 @@ class SdsaAttention(nn.Module):
             self.topk_indices,
             self.valid_counts,
             self.prefill_topk_indices,
-            _encode_layer_name(self.layer_name),
+            LayerName(self.layer_name),
             hidden_states,
         )
         input_shape = query.shape

@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -28,6 +29,7 @@ from transformers import (
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from transformers.utils.generic import is_flash_attention_requested
 
+from vllm.assets.image import ImageAsset
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -49,6 +51,7 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
     start_reload,
 )
+from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -62,12 +65,12 @@ from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
     MMEncoderAttentionFuser,
 )
-from vllm.model_executor.models.transformers.fusers.attention import (
+from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
+from vllm.model_executor.models.transformers.utils import (
     VLLM_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
+    infer_dynamic_arg_dims,
 )
-from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
-from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
     ShardId,
     StageMissingLayer,
@@ -82,6 +85,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.utils import group_and_batch_mm_items
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
@@ -315,6 +320,40 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         },
     ) as llm:
         llm.generate_greedy(["Hello"], max_tokens=8)
+
+
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Granite Docling's processor takes `fine_route` from Transformers 5.27",
+)
+def test_processor_kwarg_reaches_the_image_encoder() -> None:
+    """Granite Docling's `fine_route` processor kwarg gives each tile four times as
+    many image tokens, so Transformers' image encoder has to take it too."""
+    model_id = "ibm-granite/granite-docling-v2-500m"
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model=model_id, model_impl="transformers")
+    )
+    result = mm_processor(
+        prompt="<image>",
+        mm_items=mm_processor.info.parse_mm_data(
+            {"image": ImageAsset("stop_sign").pil_image}
+        ),
+        hf_processor_mm_kwargs={"fine_route": True},
+    )
+    _, kwargs = next(group_and_batch_mm_items(result["mm_kwargs"]["image"]))
+
+    with torch.device("meta"):
+        model = AutoModel.from_config(AutoConfig.from_pretrained(model_id))
+    encoder = MultiModalMixin._get_modality_embeddings(
+        SimpleNamespace(model=model), "image"
+    )
+    encoder_kwargs: dict[str, Any] = {}
+    stub = SimpleNamespace(
+        _get_modality_embeddings=lambda modality: encoder,
+        _process_vision_input=lambda *args, **kwargs: encoder_kwargs.update(kwargs),
+    )
+    MultiModalMixin._process_image_input(stub, **kwargs)
+    assert encoder_kwargs.get("fine_route") is True
 
 
 def test_infer_dynamic_arg_dims():
@@ -866,6 +905,36 @@ def test_marking_skipped_without_tokenizer():
     """
     vision_tower = build_marked_model(0, skip_tokenizer_init=True).vision_tower
     assert not isinstance(vision_tower, StageMissingLayer)
+
+
+@pytest.mark.parametrize(
+    ("model", "vision_config"),
+    [
+        (MULTIMODAL_MODEL, {"num_hidden_layers": 1}),
+        # Its decoder layers would receive DeepStack features
+        (
+            "Qwen/Qwen3-VL-4B-Instruct",
+            {"depth": 1, "deepstack_visual_indexes": [0]},
+        ),
+    ],
+)
+def test_encoder_only_instance_is_created(model, vision_config, tp_init):
+    """`--mm-encoder-only` drops the language model, so there are no decoder layers
+    to attach anything to."""
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=model,
+            model_impl="transformers",
+            mm_encoder_only=True,
+            hf_overrides={"vision_config": vision_config},
+        )
+    )
+    device = vllm_config.device_config.device
+    with set_current_vllm_config(vllm_config), torch.device(device):
+        hf_model = initialize_model(vllm_config).model
+    assert isinstance(hf_model.get_decoder(), StageMissingLayer)
+    encoder = hf_model.get_encoder(modality="image")
+    assert not isinstance(encoder, StageMissingLayer)
 
 
 def test_missing_encoders_are_skipped():

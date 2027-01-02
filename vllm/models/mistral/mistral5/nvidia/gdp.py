@@ -33,6 +33,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -42,6 +43,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -72,8 +74,8 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     async_tensor_h2d,
     current_stream,
@@ -81,6 +83,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
 
 logger = init_logger(__name__)
 
@@ -388,7 +391,7 @@ def gated_delta_net_prefill_cudnn_in_pool(
         assert state_checkpoints is not None
         variant_pack[tensors["state_checkpoints"]] = state_checkpoints
     workspace = torch.empty(workspace_size, dtype=torch.uint8, device=q.device)
-    handle = get_handle(q.device, current_stream())
+    handle = get_handle(q.device, current_stream().native_handle)
     execute_graph(graph, variant_pack, workspace, handle)
     return output
 
@@ -900,6 +903,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self.state_dtype(self.model_config.dtype, self.cache_config)
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        return create_conv_temporal_state_spec(
+            MambaBase.get_kv_cache_spec(self, vllm_config),
+            {
+                "q": self.q_dim // self.tp_size,
+                "k": self.k_dim // self.tp_size,
+                "v": self.v_dim // self.tp_size,
+            },
+        )
 
     def _cake_supports_windows(self, num_tokens: int) -> bool:
         """Whether `gated_delta_net_decode_fp32_state` runs this layer's windows of
@@ -1538,7 +1551,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ],
             dim=-1,
         )
-        layer_name = _encode_layer_name(self.prefix)
+        layer_name = LayerName(self.prefix)
         decay_beta = (
             torch.ops.vllm.mistral5_gdp_decay_beta(
                 hidden_states,

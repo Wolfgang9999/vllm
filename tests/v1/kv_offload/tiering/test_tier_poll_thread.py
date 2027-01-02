@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -35,6 +36,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
+    TieringOffloadingMetrics,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -45,6 +47,11 @@ from vllm.v1.kv_offload.tiering.manager import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from .test_tiering_offloading import _mock_mmap_region
+
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.usefixtures("manager_calls"),
+]
 
 _CTX = ReqContext(req_id="test")
 _EMPTY_SCHEDULE_END = ScheduleEndContext(
@@ -566,6 +573,92 @@ def test_shutdown_tears_down_under_the_lock_when_the_thread_is_stuck(
     manager.lock.release()
 
 
+class _PollAcquireLock:
+    """Lock wrapper that gates the tier-poll thread once before acquire()."""
+
+    def __init__(self, *, armed: bool = True) -> None:
+        self._lock = threading.Lock()
+        self.armed = threading.Event()
+        self.entered = threading.Event()
+        self.allow = threading.Event()
+        if armed:
+            self.armed.set()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if (
+            threading.current_thread().name == "vllm_offload_tier_poll"
+            and self.armed.is_set()
+            and not self.entered.is_set()
+        ):
+            self.entered.set()
+            self.allow.wait(timeout=5.0)
+        if timeout < 0:
+            return self._lock.acquire(blocking)
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, *args) -> None:
+        self._lock.release()
+
+
+def test_shutdown_timeout_stops_resumed_poll_thread_before_polling_tiers(monkeypatch):
+    """A poll thread stalled before acquire() must not poll closed tiers."""
+    lock = _PollAcquireLock()
+    monkeypatch.setattr(tiering_manager, "_TIER_POLL_JOIN_TIMEOUT_S", 0.05)
+    manager, tier = _make_manager(lock)
+    poll_thread = manager._tier_poll_thread
+    assert poll_thread is not None
+    try:
+        assert lock.entered.wait(timeout=5.0)
+        manager.shutdown()
+        assert tier.shutdown_saw_live_thread is True
+        polls_at_shutdown, serves_at_shutdown = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    poll_thread.join(timeout=5.0)
+    assert not poll_thread.is_alive()
+    assert (tier.polls, tier.serves) == (polls_at_shutdown, serves_at_shutdown)
+    assert manager.lock.acquire(timeout=0.5), "lock leaked by exited poll thread"
+    manager.lock.release()
+    manager.shutdown()
+
+
+def test_shutdown_while_poll_thread_waits_for_lock_skips_extra_round():
+    """A poll thread blocked in acquire() when stop is set skips poll_tiers()."""
+    lock = _PollAcquireLock(armed=False)
+    manager, tier = _make_manager(lock)
+    assert tier.served.wait(_SETTLE_S)
+    shutdown_done = threading.Event()
+
+    def run_shutdown() -> None:
+        manager.shutdown()
+        shutdown_done.set()
+
+    shutdown_thread = threading.Thread(target=run_shutdown, daemon=True)
+    try:
+        lock.armed.set()
+        assert lock.entered.wait(timeout=5.0)
+        shutdown_thread.start()
+        deadline = time.monotonic() + 5.0
+        while not manager._tier_poll_stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert manager._tier_poll_stop.is_set()
+        polls_before, serves_before = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    shutdown_thread.join(timeout=5.0)
+    assert shutdown_done.is_set()
+    assert tier.shutdown_saw_live_thread is False
+    assert (tier.polls, tier.serves) == (polls_before, serves_before)
+
+
 def test_shutdown_raises_when_the_caller_holds_the_lock(manager_and_tier, monkeypatch):
     """Skipping tier teardown must not be silent.
 
@@ -934,6 +1027,43 @@ def test_failed_submit_after_materialize_releases_primary_write():
         manager.shutdown()
 
 
+class _FailingSubmitWithoutSpaceTier(_FakeTier):
+    def submit_load(self, job_metadata) -> None:
+        assert not job_metadata.materialize()
+        raise RuntimeError("submit failed without space")
+
+
+@pytest.mark.parametrize(
+    "tier_cls,num_keys,reason",
+    [
+        (_FailingSubmitTier, 1, "transfer_error"),
+        (_MaterializingFailingSubmitTier, 1, "transfer_error"),
+        # More chunks than the primary tier has: counts only as no_space.
+        (_FailingSubmitWithoutSpaceTier, 9, "no_space"),
+    ],
+)
+def test_failed_submit_counts_its_request(tier_cls, num_keys, reason):
+    """No tier reports a promotion whose submit raised, so the manager counts it."""
+    manager, _ = _make_manager(
+        threading.Lock(), tier_cls=tier_cls, tier_poll_interval_s=0
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        for idx in range(num_keys):
+            manager._queue_promotion(0, OffloadKey(b"k%d" % idx), 16, ctx)
+
+        with pytest.raises(RuntimeError):
+            manager._flush_pending_promotions()
+
+        stats = manager._metrics.take_stats()
+        assert stats is not None
+        counted = stats.data["data"][TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS]
+        assert counted == {(reason,): 1}
+    finally:
+        manager.shutdown()
+
+
 def test_poll_tiers_flushes_refresh_batch_immediately():
     """The tier-poll path submits a refresh's promotions before the next step."""
     parent = _RecordingParent()
@@ -956,5 +1086,132 @@ def test_poll_tiers_flushes_refresh_batch_immediately():
 
         assert parent.requests == ["req-1"]
         assert len(tier.submitted) == 1
+    finally:
+        manager.shutdown()
+
+
+class _LoadTier(_SubmitTier):
+    """Polled tier that holds every key and completes loads on request."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail_submit = False
+        self.results: list[JobResult] = []
+        self.finished: list[str] = []
+
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.HIT] * len(keys)
+
+    def submit_load(self, job_metadata) -> None:
+        if self.fail_submit:
+            raise RuntimeError("submit failed")
+        super().submit_load(job_metadata)
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        results, self.results = self.results, []
+        return results
+
+    def on_request_finished(self, req_context: ReqContext) -> None:
+        self.finished.append(req_context.req_id)
+
+
+class _WriteOnlyQuietTier(_LoadTier):
+    """Unpolled tier that serves no loads, so refreshes still run off-thread."""
+
+    tolerates_off_thread_polling: ClassVar[bool] = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, access_mode=OffloadAccessMode.WRITE, **kwargs)
+
+
+class _PlanDroppingParent(OffloadingParent):
+    """Parent whose refresh releases the request's plan, on the poll thread."""
+
+    manager: TieringOffloadingManager
+
+    def refresh_request(self, req_id: str) -> None:
+        if req_id == "waiter":
+            self.manager.commit_hits((), (), ReqContext(req_id=req_id))
+
+
+@pytest.mark.parametrize("route", ["completed", "failed_submit", "dropped_plan"])
+def test_poll_round_leaves_finalization_to_the_next_step(route):
+    """A finished request whose shared promotion ends in a tier-poll round is
+    finalized by the next step: a tier that did not opt in to off-thread calls
+    must not see on_request_finished() from the poll thread."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=8, mmap_region=_mock_mmap_region(8)
+    )
+    parent = _PlanDroppingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _LoadTier,
+        _WriteOnlyQuietTier,
+        threading.Lock(),
+        offloading_parent=parent,
+        tier_poll_interval_s=0,
+    )
+    parent.manager = manager
+    tier, quiet_tier = manager.secondary_tiers
+    key = OffloadKey(b"k")
+    source, waiter = ReqContext(req_id="source"), ReqContext(req_id="waiter")
+    try:
+        for ctx in (source, waiter):
+            manager.on_new_request(ctx)
+            assert manager.commit_hits([key], [16], ctx) is not None
+        if route != "failed_submit":
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            [job] = tier.submitted
+        manager.on_request_finished(source)
+
+        if route == "completed":
+            assert job.materialize()
+            tier.results.append(JobResult(job.job_id, success=True))
+        elif route == "failed_submit":
+            tier.fail_submit = True
+            manager._tier_parents[tier].refresh_request("source")
+        else:
+            manager._tier_parents[tier].refresh_request("waiter")
+        with (
+            pytest.raises(RuntimeError, match="submit failed")
+            if route == "failed_submit"
+            else nullcontext()
+        ):
+            manager.poll_tiers()
+        assert quiet_tier.finished == []
+
+        manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+        assert quiet_tier.finished == ["source"]
+    finally:
+        manager.shutdown()
+
+
+def test_unfinalized_request_keeps_the_engine_stepping(manager_lock):
+    """An idle engine with a live poll thread takes the step that finalizes a
+    finished request whose shared promotion the thread completed."""
+    manager, tier = _make_manager(manager_lock, tier_cls=_LoadTier)
+    key = OffloadKey(b"k")
+    source, waiter = ReqContext(req_id="source"), ReqContext(req_id="waiter")
+    try:
+        with manager.lock:
+            for ctx in (source, waiter):
+                manager.on_new_request(ctx)
+                assert manager.commit_hits([key], [16], ctx) is not None
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            manager.on_request_finished(source)
+            [job] = tier.submitted
+            assert job.materialize()
+            tier.results.append(JobResult(job.job_id, success=True))
+            manager.poll_tiers()
+
+            assert manager.primary_tier.lookup([key], waiter)[0] is LookupResult.HIT
+            assert manager.has_pending_work() is True
+            manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+            assert tier.finished == ["source"]
+            assert manager.has_pending_work() is False
     finally:
         manager.shutdown()
